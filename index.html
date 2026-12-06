@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Shiranui Lens</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: #0a0a0f; color: #f0f4f8; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+    
+    #viewport { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; background: #000; }
+    video { display: none; }
+    canvas { width: 100%; height: 100%; object-fit: cover; }
+
+    #banner {
+      position: absolute; top: 12px; left: 12px; right: 12px;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid #38bdf8;
+      border-radius: 10px; padding: 10px 14px; font-size: 0.85rem;
+      backdrop-filter: blur(6px); z-index: 10; transition: border-color 0.2s;
+    }
+    #banner.shake-warning { border-color: #ef4444; background: rgba(69, 10, 10, 0.9); }
+    .badge { display: inline-block; background: #0284c7; color: #fff; font-weight: 700; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; margin-right: 6px; }
+
+    #controls {
+      background: #111827; padding: 14px 16px 24px; border-top: 1px solid #1f2937;
+      display: flex; flex-direction: column; gap: 12px; z-index: 10;
+    }
+    .slider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 0.85rem; }
+    .slider-row label { min-width: 115px; color: #9ca3af; }
+    input[type="range"] { flex: 1; accent-color: #38bdf8; }
+    .val { min-width: 48px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; color: #38bdf8; }
+
+    .btn-row { display: flex; gap: 10px; }
+    button {
+      flex: 1; padding: 12px; border: none; border-radius: 8px; font-weight: 700;
+      font-size: 0.95rem; cursor: pointer; background: #0284c7; color: white;
+    }
+    button.secondary { background: #374151; color: #e5e7eb; }
+    button:active { opacity: 0.85; }
+  </style>
+</head>
+<body>
+
+  <div id="viewport">
+    <div id="banner">
+      <span class="badge">SHIRANUI LENS</span>
+      <span id="statusText">Prop your phone against a solid object (cup, book, tripod). Hand shake will drown out micro-vibrations.</span>
+    </div>
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div id="controls">
+    <div class="slider-row">
+      <label for="ampSlider">Wave Amplification</label>
+      <input type="range" id="ampSlider" min="5" max="80" value="35" />
+      <span class="val" id="ampVal">35x</span>
+    </div>
+    <div class="slider-row">
+      <label for="modeSlider">Target Prime Band</label>
+      <input type="range" id="modeSlider" min="0" max="1" step="1" value="0" />
+      <span class="val" id="modeVal">Pulse</span>
+    </div>
+    <div class="btn-row">
+      <button id="startBtn">Start Rear Camera</button>
+      <button id="flipBtn" class="secondary">Flip Camera</button>
+    </div>
+  </div>
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const statusText = document.getElementById('statusText');
+    const banner = document.getElementById('banner');
+
+    // Fast 160x120 processing grid (19,200 nodes)
+    const GRID_W = 160;
+    const GRID_H = 120;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = GRID_W;
+    offscreen.height = GRID_H;
+    const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+
+    // Spectrally separated Prime Period Generators (Hz = 30 / p)
+    const PULSE_PRIMES = Uint8Array.of(17, 23, 29, 37, 43);
+    const HUM_PRIMES = Uint8Array.of(3, 5, 7, 11);
+    const TWO_PI = Math.PI * 2.0;
+
+    const totalPixels = GRID_W * GRID_H;
+    const MAX_PRIMES = 5;
+    let realState = new Float32Array(totalPixels * MAX_PRIMES);
+    let imagState = new Float32Array(totalPixels * MAX_PRIMES);
+    let dcBaseline = new Float32Array(totalPixels);
+    let prevLuma = new Float32Array(totalPixels);
+    let rawAc = new Float32Array(totalPixels);
+    let smoothAc = new Float32Array(totalPixels);
+    let phaseAccum = new Float64Array(MAX_PRIMES);
+
+    let frameCount = 0;
+    let stableFrames = 0;
+    let lastFrameTimestamp = -1;
+    let smoothedDt = 1.0 / 30.0;
+    let isRunning = false;
+    let sessionId = 0;
+    let facingMode = 'environment';
+    let stream = null;
+
+    const ampSlider = document.getElementById('ampSlider');
+    const modeSlider = document.getElementById('modeSlider');
+    ampSlider.oninput = () => document.getElementById('ampVal').textContent = ampSlider.value + 'x';
+    modeSlider.oninput = () => {
+      document.getElementById('modeVal').textContent = modeSlider.value === '0' ? 'Pulse' : 'Hum';
+      realState.fill(0);
+      imagState.fill(0);
+      phaseAccum.fill(0);
+      stableFrames = 0;
+    };
+
+    function scheduleNextFrame() {
+      if (!isRunning) return;
+      if ('requestVideoFrameCallback' in video) {
+        video.requestVideoFrameCallback((now, metadata) => processFrame(metadata.mediaTime, true));
+      } else {
+        requestAnimationFrame(() => processFrame(performance.now() * 0.001, false));
+      }
+    }
+
+    async function startCamera() {
+      const currentSession = ++sessionId;
+      isRunning = false;
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+
+      try {
+        const newStream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: facingMode,
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            frameRate: { ideal: 30 }
+          },
+          audio: false
+        });
+
+        if (currentSession !== sessionId) {
+          newStream.getTracks().forEach(t => t.stop());
+          return;
+        }
+
+        stream = newStream;
+        video.srcObject = stream;
+        await video.play();
+        canvas.width = GRID_W;
+        canvas.height = GRID_H;
+        canvas.style.transform = facingMode === 'user' ? 'scaleX(-1)' : 'none';
+
+        realState.fill(0);
+        imagState.fill(0);
+        dcBaseline.fill(0);
+        prevLuma.fill(0);
+        phaseAccum.fill(0);
+        frameCount = 0;
+        stableFrames = 0;
+        lastFrameTimestamp = -1;
+        smoothedDt = 1.0 / 30.0;
+        isRunning = true;
+        scheduleNextFrame();
+      } catch (err) {
+        if (currentSession === sessionId) {
+          statusText.textContent = "Camera blocked. Open via HTTPS (GitHub Pages) and allow camera permissions.";
+        }
+      }
+    }
+
+    document.getElementById('startBtn').onclick = startCamera;
+    document.getElementById('flipBtn').onclick = () => {
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      startCamera();
+    };
+    function processFrame(timestampSec, isHardwareCallback) {
+      if (!isRunning) return;
+
+      const currentTs = (typeof timestampSec === 'number' && Number.isFinite(timestampSec))
+        ? timestampSec
+        : (performance.now() * 0.001);
+
+      const elapsedSinceLast = currentTs - lastFrameTimestamp;
+      const isNewFrame = isHardwareCallback
+        ? (currentTs !== lastFrameTimestamp)
+        : (lastFrameTimestamp < 0 || elapsedSinceLast >= 0.028);
+
+      if (video.readyState >= video.HAVE_CURRENT_DATA && isNewFrame) {
+        const dt = frameCount === 0 ? (1.0 / 30.0) : Math.min(0.2, Math.max(0.005, elapsedSinceLast));
+        lastFrameTimestamp = currentTs;
+        if (frameCount > 0) {
+          smoothedDt = 0.9 * smoothedDt + 0.1 * dt;
+        }
+        const currentFps = 1.0 / smoothedDt;
+
+        offCtx.drawImage(video, 0, 0, GRID_W, GRID_H);
+        const frame = offCtx.getImageData(0, 0, GRID_W, GRID_H);
+        const data = frame.data;
+
+        const amp = parseFloat(ampSlider.value);
+        const activePrimes = modeSlider.value === '0' ? PULSE_PRIMES : HUM_PRIMES;
+        const numP = activePrimes.length;
+
+        const decay = Math.exp(-dt / 0.95);
+        const dcAlpha = Math.exp(-dt / 1.30);
+        frameCount++;
+
+        let globalMotion = 0;
+        let inlierAcSum = 0;
+        let inlierCount = 0;
+
+        // Pass 1: Frame-rate invariant DC-blocked luminance + motion detection
+        for (let i = 0; i < totalPixels; i++) {
+          const idx = i * 4;
+          const luma = 0.2 * data[idx] + 0.7 * data[idx + 1] + 0.1 * data[idx + 2];
+
+          if (frameCount === 1) {
+            dcBaseline[i] = luma;
+            prevLuma[i] = luma;
+            rawAc[i] = 0;
+          } else {
+            dcBaseline[i] = dcAlpha * dcBaseline[i] + (1.0 - dcAlpha) * luma;
+            const ac = luma - dcBaseline[i];
+            rawAc[i] = ac;
+
+            if (Math.abs(ac) < 12.0) {
+              inlierAcSum += ac;
+              inlierCount++;
+            }
+
+            globalMotion += Math.abs(luma - prevLuma[i]);
+            prevLuma[i] = luma;
+          }
+        }
+
+        const motionVelocity = (globalMotion / totalPixels) / dt;
+        const isShaking = motionVelocity > 250.0;
+        const isExposureJump = !isShaking && frameCount > 15 && inlierCount < totalPixels * 0.5;
+
+        if (isShaking || isExposureJump || frameCount <= 15) {
+          stableFrames = 0;
+          realState.fill(0);
+          imagState.fill(0);
+          dcBaseline.set(prevLuma);
+          rawAc.fill(0);
+          inlierAcSum = 0;
+          inlierCount = totalPixels;
+        } else {
+          stableFrames++;
+          if (stableFrames === 1) {
+            dcBaseline.set(prevLuma);
+            rawAc.fill(0);
+            inlierAcSum = 0;
+            inlierCount = totalPixels;
+          }
+        }
+
+        const meanExposureShift = inlierCount > 0 ? (inlierAcSum / inlierCount) : 0;
+
+        // Pass 2: Full-canvas clamped 3x3 spatial noise-suppression filter
+        for (let y = 0; y < GRID_H; y++) {
+          const y0 = y > 0 ? y - 1 : 0;
+          const y2 = y < GRID_H - 1 ? y + 1 : GRID_H - 1;
+          const r0 = y0 * GRID_W;
+          const r1 = y * GRID_W;
+          const r2 = y2 * GRID_W;
+
+          for (let x = 0; x < GRID_W; x++) {
+            const x0 = x > 0 ? x - 1 : 0;
+            const x2 = x < GRID_W - 1 ? x + 1 : GRID_W - 1;
+            const c = r1 + x;
+
+            const sum3x3 =
+              rawAc[r0 + x0] + rawAc[r0 + x] + rawAc[r0 + x2] +
+              rawAc[r1 + x0] + rawAc[c]      + rawAc[r1 + x2] +
+              rawAc[r2 + x0] + rawAc[r2 + x] + rawAc[r2 + x2];
+
+            smoothAc[c] = (sum3x3 / 9.0) - meanExposureShift;
+          }
+        }
+
+        // Precompute modulo-2pi oscillators with 0.48*Fs Nyquist anti-aliasing guard
+        const cosWeights = new Float32Array(numP);
+        const sinWeights = new Float32Array(numP);
+        const nyquistValid = new Uint8Array(numP);
+        for (let k = 0; k < numP; k++) {
+          const freqHz = 30.0 / activePrimes[k];
+          nyquistValid[k] = freqHz < (0.48 * currentFps) ? 1 : 0;
+          phaseAccum[k] = (phaseAccum[k] + TWO_PI * freqHz * dt) % TWO_PI;
+          cosWeights[k] = Math.cos(phaseAccum[k]);
+          sinWeights[k] = Math.sin(phaseAccum[k]);
+        }
+
+        // Pass 3: Transient-gated, Nyquist-safe quadrature demodulation
+        if (!isShaking && !isExposureJump && stableFrames > 10) {
+          const ramp = stableFrames < 30 ? (stableFrames - 10) / 20.0 : 1.0;
+          const effectiveAmp = amp * ramp;
+
+          for (let i = 0; i < totalPixels; i++) {
+            const cleanSignal = smoothAc[i];
+            const baseOffset = i * MAX_PRIMES;
+
+            let maxPhaseSignal = 0;
+            let maxMagSq = 0;
+
+            for (let k = 0; k < numP; k++) {
+              if (!nyquistValid[k]) continue;
+
+              const pIdx = baseOffset + k;
+              const r = decay * realState[pIdx] + (1.0 - decay) * (cleanSignal * cosWeights[k]);
+              const im = decay * imagState[pIdx] - (1.0 - decay) * (cleanSignal * sinWeights[k]);
+              realState[pIdx] = r;
+              imagState[pIdx] = im;
+
+              const magSq = r * r + im * im;
+              if (magSq > maxMagSq) {
+                maxMagSq = magSq;
+                maxPhaseSignal = 2.0 * (r * cosWeights[k] - im * sinWeights[k]);
+              }
+            }
+
+            const vibration = maxPhaseSignal * effectiveAmp;
+            if (Math.abs(vibration) > 3.0) {
+              const idx = i * 4;
+              const rBase = data[idx] * 0.85;
+              const gBase = data[idx + 1] * 0.85;
+              const bBase = data[idx + 2] * 0.85;
+
+              data[idx]     = Math.min(255, Math.max(0, rBase + vibration * 1.5));
+              data[idx + 1] = Math.min(255, Math.max(0, gBase - Math.abs(vibration) * 0.3));
+              data[idx + 2] = Math.min(255, Math.max(0, bBase - vibration * 1.5));
+            }
+          }
+        }
+
+        if (isShaking) {
+          banner.classList.add('shake-warning');
+          statusText.textContent = "TOO MUCH MOTION: Phone is moving! Rest it against a solid object.";
+        } else if (stableFrames <= 10) {
+          banner.classList.remove('shake-warning');
+          statusText.textContent = "CALIBRATING: Settling sensor exposure & DC baseline...";
+        } else {
+          banner.classList.remove('shake-warning');
+          statusText.textContent = `STABILIZED (${Math.round(currentFps)} FPS): Nyquist-safe prime resonance active.`;
+        }
+
+        ctx.putImageData(frame, 0, 0);
+      }
+
+      scheduleNextFrame();
+    }
+  </script>
+</body>
+</html>
